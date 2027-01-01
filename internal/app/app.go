@@ -24,7 +24,37 @@ import (
 	"github.com/ashep/ujds/sql"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
+
+type protoJSONCodec struct{}
+
+func (protoJSONCodec) Name() string { return "json" }
+
+func (protoJSONCodec) Marshal(message any) ([]byte, error) {
+	msg, ok := message.(proto.Message)
+	if !ok {
+		return nil, fmt.Errorf("message %T does not implement proto.Message", message)
+	}
+	return protojson.MarshalOptions{EmitDefaultValues: true}.Marshal(msg)
+}
+
+func (protoJSONCodec) Unmarshal(data []byte, message any) error {
+	msg, ok := message.(proto.Message)
+	if !ok {
+		return fmt.Errorf("message %T does not implement proto.Message", message)
+	}
+	return protojson.UnmarshalOptions{}.Unmarshal(data, msg)
+}
+
+func newRecordServiceHandler(
+	handler recordconnect.RecordServiceHandler,
+	opts ...connect.HandlerOption,
+) (string, http.Handler) {
+	allOpts := append([]connect.HandlerOption{connect.WithCodec(protoJSONCodec{})}, opts...)
+	return recordconnect.NewRecordServiceHandler(handler, allOpts...)
+}
 
 var readOnlyProcedures = map[string]bool{
 	indexconnect.IndexServiceGetProcedure:       true,
@@ -96,7 +126,7 @@ func Run(rt *runner.Runtime[Config]) error { //nolint:cyclop // to do
 	)
 	srv.Handle(indexPath, cors(indexHandler))
 
-	recordPath, recordHandler := recordconnect.NewRecordServiceHandler(
+	recordPath, recordHandler := newRecordServiceHandler(
 		recordhandler.New(ir, rr, idxNameValidator, recIDValidator, recDataValidator, time.Now, rt.Log),
 		icps,
 	)

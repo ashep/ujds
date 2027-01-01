@@ -1,10 +1,141 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
+	recordproto "github.com/ashep/ujds/sdk/proto/ujds/record/v1"
+	recordconnect "github.com/ashep/ujds/sdk/proto/ujds/record/v1/v1connect"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type stubRecordService struct {
+	recordconnect.UnimplementedRecordServiceHandler
+	findResp *recordproto.FindResponse
+	getResp  *recordproto.GetResponse
+}
+
+func (s *stubRecordService) Find(
+	_ context.Context,
+	_ *connect.Request[recordproto.FindRequest],
+) (*connect.Response[recordproto.FindResponse], error) {
+	return connect.NewResponse(s.findResp), nil
+}
+
+func (s *stubRecordService) Get(
+	_ context.Context,
+	_ *connect.Request[recordproto.GetRequest],
+) (*connect.Response[recordproto.GetResponse], error) {
+	return connect.NewResponse(s.getResp), nil
+}
+
+func TestRecordFindJSONAlwaysIncludesRecordsAndCursor(t *testing.T) {
+	tests := []struct {
+		name string
+		resp *recordproto.FindResponse
+		want string
+	}{
+		{
+			name: "zero-value response emits cursor and records",
+			resp: &recordproto.FindResponse{},
+			want: `{"cursor":"0","records":[]}`,
+		},
+		{
+			name: "empty response emits cursor and records",
+			resp: &recordproto.FindResponse{Cursor: 0, Records: []*recordproto.Record{}},
+			want: `{"cursor":"0","records":[]}`,
+		},
+		{
+			name: "non-empty response with zero cursor emits cursor",
+			resp: &recordproto.FindResponse{
+				Cursor: 0,
+				Records: []*recordproto.Record{
+					{Id: "r1", Rev: 1, Index: "books", Data: "{}"},
+				},
+			},
+			want: `{"cursor":"0","records":[{"id":"r1","rev":"1","index":"books","createdAt":"0","updatedAt":"0","touchedAt":"0","data":"{}"}]}`,
+		},
+		{
+			name: "non-empty response with cursor emits cursor and records",
+			resp: &recordproto.FindResponse{
+				Cursor: 42,
+				Records: []*recordproto.Record{
+					{Id: "r2", Rev: 2, Index: "books", Data: `{"a":1}`},
+				},
+			},
+			want: `{"cursor":"42","records":[{"id":"r2","rev":"2","index":"books","createdAt":"0","updatedAt":"0","touchedAt":"0","data":"{\"a\":1}"}]}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path, handler := newRecordServiceHandler(&stubRecordService{findResp: tc.resp})
+			mux := http.NewServeMux()
+			mux.Handle(path, handler)
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			res, err := http.Post(
+				srv.URL+recordconnect.RecordServiceFindProcedure,
+				"application/json",
+				strings.NewReader(`{"index":"books"}`),
+			)
+			if err != nil {
+				t.Fatalf("POST failed: %v", err)
+			}
+			defer res.Body.Close()
+
+			body, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatalf("read body failed: %v", err)
+			}
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("unexpected status %d: %s", res.StatusCode, string(body))
+			}
+			var raw map[string]any
+			require.NoError(t, json.Unmarshal(body, &raw))
+			assert.Contains(t, raw, "cursor")
+			assert.Contains(t, raw, "records")
+			assert.JSONEq(t, tc.want, string(body))
+		})
+	}
+}
+
+func TestRecordGetJSONOmitsUnsetRecordMessage(t *testing.T) {
+	path, handler := newRecordServiceHandler(&stubRecordService{getResp: &recordproto.GetResponse{}})
+	mux := http.NewServeMux()
+	mux.Handle(path, handler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	res, err := http.Post(
+		srv.URL+recordconnect.RecordServiceGetProcedure,
+		"application/json",
+		strings.NewReader(`{"index":"books","id":"missing"}`),
+	)
+	if err != nil {
+		t.Fatalf("POST failed: %v", err)
+	}
+	defer res.Body.Close()
+
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read body failed: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", res.StatusCode, string(body))
+	}
+	if string(body) != `{}` {
+		t.Fatalf("got %s, want {}", string(body))
+	}
+}
 
 func TestCheckAuth(t *testing.T) {
 	const (
