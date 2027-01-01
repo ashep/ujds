@@ -36,24 +36,51 @@ func (s *stubRecordService) Get(
 	return connect.NewResponse(s.getResp), nil
 }
 
+func postJSON(t *testing.T, url, payload string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, strings.NewReader(payload))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, res.Body.Close())
+	}()
+
+	body, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	return res, body
+}
+
 func TestRecordFindJSONAlwaysIncludesRecordsAndCursor(t *testing.T) {
 	tests := []struct {
-		name string
-		resp *recordproto.FindResponse
-		want string
+		name    string
+		payload string
+		resp    *recordproto.FindResponse
+		want    string
 	}{
 		{
-			name: "zero-value response emits cursor and records",
-			resp: &recordproto.FindResponse{},
-			want: `{"cursor":"0","records":[]}`,
+			name:    "zero-value response emits cursor and records",
+			payload: `{"index":"books"}`,
+			resp:    &recordproto.FindResponse{},
+			want:    `{"cursor":"0","records":[]}`,
 		},
 		{
-			name: "empty response emits cursor and records",
-			resp: &recordproto.FindResponse{Cursor: 0, Records: []*recordproto.Record{}},
-			want: `{"cursor":"0","records":[]}`,
+			name:    "empty response emits cursor and records",
+			payload: `{"index":"books"}`,
+			resp:    &recordproto.FindResponse{Cursor: 0, Records: []*recordproto.Record{}},
+			want:    `{"cursor":"0","records":[]}`,
 		},
 		{
-			name: "non-empty response with zero cursor emits cursor",
+			name:    "unknown request field is discarded",
+			payload: `{"index":"books","futureField":"ignored"}`,
+			resp:    &recordproto.FindResponse{},
+			want:    `{"cursor":"0","records":[]}`,
+		},
+		{
+			name:    "non-empty response with zero cursor emits cursor",
+			payload: `{"index":"books"}`,
 			resp: &recordproto.FindResponse{
 				Cursor: 0,
 				Records: []*recordproto.Record{
@@ -63,7 +90,8 @@ func TestRecordFindJSONAlwaysIncludesRecordsAndCursor(t *testing.T) {
 			want: `{"cursor":"0","records":[{"id":"r1","rev":"1","index":"books","createdAt":"0","updatedAt":"0","touchedAt":"0","data":"{}"}]}`,
 		},
 		{
-			name: "non-empty response with cursor emits cursor and records",
+			name:    "non-empty response with cursor emits cursor and records",
+			payload: `{"index":"books"}`,
 			resp: &recordproto.FindResponse{
 				Cursor: 42,
 				Records: []*recordproto.Record{
@@ -82,23 +110,9 @@ func TestRecordFindJSONAlwaysIncludesRecordsAndCursor(t *testing.T) {
 			srv := httptest.NewServer(mux)
 			defer srv.Close()
 
-			res, err := http.Post(
-				srv.URL+recordconnect.RecordServiceFindProcedure,
-				"application/json",
-				strings.NewReader(`{"index":"books"}`),
-			)
-			if err != nil {
-				t.Fatalf("POST failed: %v", err)
-			}
-			defer res.Body.Close()
+			res, body := postJSON(t, srv.URL+recordconnect.RecordServiceFindProcedure, tc.payload)
+			require.Equal(t, http.StatusOK, res.StatusCode, string(body))
 
-			body, err := io.ReadAll(res.Body)
-			if err != nil {
-				t.Fatalf("read body failed: %v", err)
-			}
-			if res.StatusCode != http.StatusOK {
-				t.Fatalf("unexpected status %d: %s", res.StatusCode, string(body))
-			}
 			var raw map[string]any
 			require.NoError(t, json.Unmarshal(body, &raw))
 			assert.Contains(t, raw, "cursor")
@@ -108,6 +122,18 @@ func TestRecordFindJSONAlwaysIncludesRecordsAndCursor(t *testing.T) {
 	}
 }
 
+func TestRecordFindJSONRejectsEmptyPayload(t *testing.T) {
+	path, handler := newRecordServiceHandler(&stubRecordService{findResp: &recordproto.FindResponse{}})
+	mux := http.NewServeMux()
+	mux.Handle(path, handler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	res, body := postJSON(t, srv.URL+recordconnect.RecordServiceFindProcedure, "")
+	assert.Equal(t, http.StatusBadRequest, res.StatusCode)
+	assert.Contains(t, string(body), "zero-length payload is not a valid JSON object")
+}
+
 func TestRecordGetJSONOmitsUnsetRecordMessage(t *testing.T) {
 	path, handler := newRecordServiceHandler(&stubRecordService{getResp: &recordproto.GetResponse{}})
 	mux := http.NewServeMux()
@@ -115,26 +141,9 @@ func TestRecordGetJSONOmitsUnsetRecordMessage(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	res, err := http.Post(
-		srv.URL+recordconnect.RecordServiceGetProcedure,
-		"application/json",
-		strings.NewReader(`{"index":"books","id":"missing"}`),
-	)
-	if err != nil {
-		t.Fatalf("POST failed: %v", err)
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("read body failed: %v", err)
-	}
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("unexpected status %d: %s", res.StatusCode, string(body))
-	}
-	if string(body) != `{}` {
-		t.Fatalf("got %s, want {}", string(body))
-	}
+	res, body := postJSON(t, srv.URL+recordconnect.RecordServiceGetProcedure, `{"index":"books","id":"missing"}`)
+	require.Equal(t, http.StatusOK, res.StatusCode, string(body))
+	assert.JSONEq(t, `{}`, string(body))
 }
 
 func TestCheckAuth(t *testing.T) {

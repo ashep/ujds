@@ -45,7 +45,13 @@ func (protoJSONCodec) Unmarshal(data []byte, message any) error {
 	if !ok {
 		return fmt.Errorf("message %T does not implement proto.Message", message)
 	}
-	return protojson.UnmarshalOptions{}.Unmarshal(data, msg)
+	if len(data) == 0 {
+		return errors.New("zero-length payload is not a valid JSON object")
+	}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, msg); err != nil {
+		return fmt.Errorf("unmarshal into %T: %w", message, err)
+	}
+	return nil
 }
 
 func newRecordServiceHandler(
